@@ -243,35 +243,15 @@ if NEEDS_SCRAPE:
         prod_sh_key = PRODUCTION_SHEET_URL.split('/d/')[1].split('/edit')[0]
         sh_prod = gc.open_by_key(prod_sh_key)
 
-        # ★ログイン処理（指定PWで失敗したら、もう片方のPWモードで自動再試行）
-        # JKSの更新ボタン経由ではPW_MODEが渡らずmode1固定になるため、
-        # PWモード不一致でログインできず0件のまま「完了」扱いになる問題への対策
-        def try_login(pw):
-            driver.get(LOGIN_URL)
-            sleep(3)
-            driver.find_element(By.ID, "cardNo1").send_keys(USER_ID_1)
-            driver.find_element(By.ID, "cardNo2").send_keys(USER_ID_2)
-            driver.find_element(By.ID, "password").send_keys(pw)
-            driver.find_element(By.ID, "password").send_keys(Keys.RETURN)
-            sleep(5)
-            driver.get("https://dailycheck.tc-extsys.jp/tcrappsweb/web/routineStation.html")
-            sleep(2)
-            # ログイン画面に戻されていれば失敗
-            still_login = ("login" in driver.current_url.lower()) or bool(driver.find_elements(By.ID, "password"))
-            return not still_login
-
-        other_mode = "mode2" if PW_MODE == "mode1" else "mode1"
-        login_ok = try_login(PASSWORD)
-        if not login_ok:
-            print(f"!! [ログイン失敗] {PW_MODE} で失敗。{other_mode} で再試行します...")
-            other_pw = PASSWORD_MAP.get(other_mode, "")
-            if other_pw:
-                login_ok = try_login(other_pw)
-                if login_ok:
-                    print(f"[ログイン成功] {other_mode} でログインしました。")
-                    send_discord_notification(f"ℹ️ {TARGET_AREA.upper()} 指定PW({PW_MODE})でログイン失敗のため {other_mode} でログインしました。")
-        if not login_ok:
-            raise Exception(f"TMAログイン失敗（mode1/mode2とも不可）")
+        driver.get(LOGIN_URL)
+        sleep(3)
+        driver.find_element(By.ID, "cardNo1").send_keys(USER_ID_1)
+        driver.find_element(By.ID, "cardNo2").send_keys(USER_ID_2)
+        driver.find_element(By.ID, "password").send_keys(PASSWORD)
+        driver.find_element(By.ID, "password").send_keys(Keys.RETURN)
+        sleep(5)
+        driver.get("https://dailycheck.tc-extsys.jp/tcrappsweb/web/routineStation.html")
+        sleep(2)
 
         for i, item in enumerate(target_stations):
             if (i > 0) and (i % 20 == 0):
@@ -318,10 +298,6 @@ if NEEDS_SCRAPE:
                     if len(status_list) < 288: status_list += ["×"] * (288 - len(status_list))
                     collected_data.append([city, station_name, plate, model.strip(), start_time_str, "".join(status_list)])
                 except: pass
-
-        # ★0件検知: 対象ステーションがあるのに1台も取れない場合は異常として停止
-        if len(collected_data) == 0:
-            raise Exception(f"取得0件（対象{len(target_stations)}ステーション）。TMA側の異常の可能性")
 
         if STAGE == 'scrape':
             # ★scrape専用: 収集結果をJSONに保存。書き込みはwrite jobに任せる
