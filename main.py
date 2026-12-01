@@ -14,6 +14,10 @@
 # 6. ★書き込みリトライ発生時のDiscord通知を追加（label付き）。
 #    5回とも失敗した場合は専用の「上限到達」通知のみ送信し、
 #    従来の「重大なエラー」通知とは重複させない
+# 7. ★ステーション名の紛らわしい文字対策:
+#    見た目が英字と同じキリル文字・ギリシャ文字（例: キリル文字の「М」）や
+#    ゼロ幅文字が混入しても一致判定できるよう、ステーション名の正規化で
+#    英字への置換・ゼロ幅文字の除去を行う（GAS側normalizeKey_と同じ考え方）
 # ==========================================================
 import sys
 import os
@@ -70,6 +74,32 @@ def normalize_plate(s):
     if not s:
         return ""
     return re.sub(r'[\s\u3000]', '', str(s)).strip()
+
+# ==========================================================
+# ★紛らわしい文字の置換
+# 英字と見た目が同じキリル文字・ギリシャ文字を英字に置き換え、
+# ゼロ幅文字・BOMを除去する。NFKCでは変換されないため個別に対応する。
+# ==========================================================
+LOOKALIKE_CHAR_MAP = str.maketrans({
+    # キリル文字（大文字）
+    'А': 'A', 'В': 'B', 'Е': 'E', 'К': 'K', 'М': 'M', 'Н': 'H', 'О': 'O',
+    'Р': 'P', 'С': 'C', 'Т': 'T', 'У': 'Y', 'Х': 'X', 'Ѕ': 'S', 'І': 'I', 'Ј': 'J',
+    # キリル文字（小文字）
+    'а': 'a', 'е': 'e', 'о': 'o', 'р': 'p', 'с': 'c', 'у': 'y', 'х': 'x',
+    'ѕ': 's', 'і': 'i', 'ј': 'j', 'к': 'k', 'м': 'm', 'н': 'h', 'т': 't', 'в': 'b',
+    # ギリシャ文字（大文字）
+    'Α': 'A', 'Β': 'B', 'Ε': 'E', 'Ζ': 'Z', 'Η': 'H', 'Ι': 'I', 'Κ': 'K',
+    'Μ': 'M', 'Ν': 'N', 'Ο': 'O', 'Ρ': 'P', 'Τ': 'T', 'Υ': 'Y', 'Χ': 'X',
+    # ギリシャ文字（小文字）
+    'ο': 'o', 'ν': 'v', 'ρ': 'p',
+    # ゼロ幅文字・BOM（除去）
+    '\u200b': None, '\u200c': None, '\u200d': None, '\u2060': None, '\ufeff': None,
+})
+
+def normalize_lookalike_chars(s):
+    if not s:
+        return ""
+    return str(s).translate(LOOKALIKE_CHAR_MAP)
 
 # 1. ログイン情報設定
 LOGIN_URL = "https://dailycheck.tc-extsys.jp/tcrappsweb/web/login/tawLogin.html"
@@ -191,7 +221,7 @@ if NEEDS_SCRAPE:
 
         def normalize_station_name(name):
             if pd.isna(name) or name is None: return ""
-            return unicodedata.normalize('NFKC', str(name)).replace(' ', '').replace('　', '').lower()
+            return normalize_lookalike_chars(unicodedata.normalize('NFKC', str(name))).replace(' ', '').replace('　', '').lower()
 
         inspection_status_map = {}
         if len(inspection_values) > 1:
