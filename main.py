@@ -23,6 +23,18 @@
 #    force_allを含む全モードで、inspectionlogに存在するステーションだけを取得する。
 #    inspectionlogに無いステーションは担当外として取得しない（2.の新設扱いは廃止）。
 #    force_allはステータス(checked等)による絞り込みのみ行わない
+# 9. ★TMAサーバー遅延対策（片山用yoyakuと同じ処理を2026-12-14に移植）:
+#    - 固定sleepをやめ、ローディング画面消滅・車両BOX出現をWebDriverWaitで待機
+#    - ページ読込タイムアウトを設定（1ページの無限待ちで全体が止まらないように）
+#    - ログイン成否を確認し、失敗時は1回だけ再ログイン
+#    - ステーション単位で最大3回試行（予約表の未描画・セッション切れ・タイムアウト）
+#    - それでも失敗したステーションは最後にまとめてもう1周
+#    - 取得できなかったステーション/車両はJSON経由でwrite jobへ渡し、完了通知に添える
+#    - 再試行で順序が崩れないよう、結果は元のステーション順で組み立てる
+# 10. ★ログイン失敗時のエビデンス保存（片山用yoyakuと同じ処理を2026-12-14に移植）:
+#    - 失敗した時点の画面を evidence/ に撮影（ID・PW欄は空にしてから撮る）
+#    - URL・ページタイトル・入力欄の名前をログに出力
+#    - 「ログイン画面が出ない」と「ID・PW入力後に進まない」を別のエラーとして表示
 # ==========================================================
 import sys
 import os
@@ -45,6 +57,7 @@ STAGE = os.environ.get('STAGE', 'all').lower()
 NEEDS_SCRAPE = STAGE in ('scrape', 'all')
 NEEDS_WRITE = STAGE in ('write', 'all')
 COLLECTED_DATA_FILE = "collected_data.json"
+EVIDENCE_DIR = "evidence"  # ★ログイン失敗時の画面の保存先
 
 # Seleniumはscrape段階でのみ必要
 if NEEDS_SCRAPE:
@@ -54,6 +67,10 @@ if NEEDS_SCRAPE:
     from webdriver_manager.chrome import ChromeDriverManager
     from selenium.webdriver.common.by import By
     from selenium.webdriver.common.keys import Keys
+    # ★遅延対策: 待機・例外判定用
+    from selenium.webdriver.support.ui import WebDriverWait
+    from selenium.webdriver.support import expected_conditions as EC
+    from selenium.common.exceptions import TimeoutException, WebDriverException
 
 # --- Discord通知用設定 ---
 DISCORD_WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK_URL", "")
@@ -78,7 +95,7 @@ def send_discord_notification(message):
 def normalize_plate(s):
     if not s:
         return ""
-    return re.sub(r'[\s\u3000]', '', str(s)).strip()
+    return re.sub(r'[\s　]', '', str(s)).strip()
 
 # ==========================================================
 # ★紛らわしい文字の置換
@@ -106,6 +123,22 @@ def normalize_lookalike_chars(s):
         return ""
     return str(s).translate(LOOKALIKE_CHAR_MAP)
 
+# ==========================================================
+# ★取得失敗一覧をDiscord通知用の文字列にまとめる
+# 長くなりすぎないよう先頭20件まで表示し、残りは件数のみ
+# ==========================================================
+def format_failures(failed_stations, failed_vehicles):
+    lines = []
+    if failed_stations:
+        shown = "、".join(failed_stations[:20])
+        more = f" 他{len(failed_stations) - 20}件" if len(failed_stations) > 20 else ""
+        lines.append(f"取得失敗ステーション {len(failed_stations)}件: {shown}{more}")
+    if failed_vehicles:
+        shown = "、".join(failed_vehicles[:20])
+        more = f" 他{len(failed_vehicles) - 20}件" if len(failed_vehicles) > 20 else ""
+        lines.append(f"取得失敗車両 {len(failed_vehicles)}台: {shown}{more}")
+    return "\n".join(lines)
+
 # 1. ログイン情報設定
 LOGIN_URL = "https://dailycheck.tc-extsys.jp/tcrappsweb/web/login/tawLogin.html"
 USER_ID_1 = os.environ.get("TMA_ID_1", "0030")
@@ -127,6 +160,19 @@ JKS_SHEET_ID = "1sHT_qmnAV6gfQ--MMmK-WVhFqgxzDTTRwFXmAwifozI"
 CSV_FILE_NAME = "station_code_map.csv"
 INSPECTION_SHEET_URL = "https://docs.google.com/spreadsheets/d/1QvT_eA1ir-cjOcI1_WDDqjpFlrsBWjjfeqgRduEw4xI/edit"
 
+# ★遅延対策: 待機・再試行の設定
+PAGE_LOAD_TIMEOUT = 60       # 1ページの読込上限(秒)
+LOADING_WAIT_TIMEOUT = 30    # ローディング画面が消えるまでの上限(秒)
+BOX_WAIT_TIMEOUT = 10        # ローディング後、車両BOXが出るまでの上限(秒)
+TIMETABLE_WAIT_TIMEOUT = 90  # 車両BOX出現後、予約表が描画されるまでの上限(秒)
+                             # ★描画が遅い車両はリロードせず同じページのまま待つ（リロードすると描画が最初からやり直しになるため）
+STATION_MAX_ATTEMPTS = 3     # 1ステーションあたりの試行回数
+EMPTY_MAX_ATTEMPTS = 2       # 車両0台だった場合の試行回数（本当に0台のステーションで時間を浪費しないため少なめ）
+RETRY_BASE_WAIT = 5          # 再試行前の待機(秒)。試行ごとに倍
+SECOND_PASS_WAIT = 30        # 失敗分をもう1周する前の待機(秒)
+RETRY_ROUNDS_MAX = 5         # ★再巡回の最大周回数（全部取れるまで繰り返すが、永久に止まらないよう上限を設ける）
+RETRY_TIME_BUDGET = 30 * 60  # ★再巡回の合計時間の上限(秒)。超えたら取れた分だけで書き込みへ進む
+
 # 3. Google認証
 SERVICE_ACCOUNT_KEY_FILE = "service_account.json"
 if not os.path.exists(SERVICE_ACCOUNT_KEY_FILE):
@@ -142,6 +188,15 @@ gc = gspread.service_account(filename=SERVICE_ACCOUNT_KEY_FILE)
 # 「重大なエラー」通知と重複させないための目印として使う。
 # ==========================================================
 class RetryExhaustedError(Exception):
+    pass
+
+# ★遅延対策用の例外
+class StationNotReady(Exception):
+    """ページが描画しきっていない（再試行対象）"""
+    pass
+
+class SessionExpired(Exception):
+    """ログイン画面へ戻された（再ログイン後に再試行）"""
     pass
 
 # ==========================================================
@@ -180,6 +235,8 @@ def with_retry(func, *args, label="不明な処理", **kwargs):
         raise last_exception
 
 collected_data = []
+failed_stations = []   # ★最終的に取得できなかったステーション名
+failed_vehicles = []   # ★ステーションは取れたが予約表が取れなかった車両（station/plate）
 
 if NEEDS_SCRAPE:
     # ==========================================================
@@ -188,7 +245,7 @@ if NEEDS_SCRAPE:
     if not os.path.exists(CSV_FILE_NAME):
         raise FileNotFoundError(f"エラー: '{CSV_FILE_NAME}' が見つかりません。")
 
-    df_map = pd.read_csv(CSV_FILE_NAME)
+    df_map = pd.read_csv(CSV_FILE_NAME, encoding='utf-8')
     df_map.columns = df_map.columns.str.strip()
     if 'area' in df_map.columns: df_map = df_map.rename(columns={'area': 'city'})
     if 'station_name' in df_map.columns: df_map = df_map.rename(columns={'station_name': 'station'})
@@ -263,17 +320,247 @@ if NEEDS_SCRAPE:
         send_discord_notification(f"⚠️ 【データなし】 {TARGET_AREA.upper()} 更新対象データがありません。")
         if STAGE == 'scrape':
             with open(COLLECTED_DATA_FILE, "w", encoding="utf-8") as f:
-                json.dump({"target_area": TARGET_AREA, "collected_data": []}, f, ensure_ascii=False)
+                json.dump({"target_area": TARGET_AREA, "collected_data": [], "failed_stations": [], "failed_vehicles": []}, f, ensure_ascii=False)
         sys.exit()
 
     # ==========================================================
     # ドライバ設定
+    # ★遅延対策: ページ読込タイムアウトを設定し、落ちた時に作り直せるよう関数化
     # ==========================================================
-    options = Options()
-    options.add_argument('--headless')
-    options.add_argument('--no-sandbox')
-    options.add_argument('--disable-dev-shm-usage')
-    driver = webdriver.Chrome(service=Service(ChromeDriverManager().install()), options=options)
+    def create_driver():
+        options = Options()
+        options.add_argument('--headless')
+        options.add_argument('--no-sandbox')
+        options.add_argument('--disable-dev-shm-usage')
+        d = webdriver.Chrome(service=Service(ChromeDriverManager().install()), options=options)
+        d.set_page_load_timeout(PAGE_LOAD_TIMEOUT)
+        return d
+
+    # ==========================================================
+    # ★ログイン失敗時のエビデンス保存
+    # 公開リポジトリのArtifactsに載るため、入力欄を空にしてから撮影する
+    # （空にできなかった場合は撮影しない）
+    # ==========================================================
+    def save_login_evidence(d, attempt):
+        try:
+            # URLの ? や ; 以降にはセッション情報が入り得るためログに出さない
+            print(f"   [画面] URL: {re.split('[?;#]', d.current_url)[0]}")
+            print(f"   [画面] タイトル: {d.title}")
+            names = d.execute_script(
+                "var a = Array.from(document.querySelectorAll('input'));"
+                "a.forEach(function(e){ if (!['submit','button','hidden'].includes(e.type)) e.value = ''; });"
+                "return a.map(function(e){ return e.id || e.name || e.type; });"
+            )
+            print(f"   [画面] 入力欄: {', '.join(names) if names else 'なし'}")
+            os.makedirs(EVIDENCE_DIR, exist_ok=True)
+            filename = f"{EVIDENCE_DIR}/ERROR_LoginFailed_{attempt}.png"
+            if d.save_screenshot(filename):
+                print(f"   [写] 保存: {filename}")
+            else:
+                print("   [写] 撮影失敗")
+        except Exception as e:
+            print(f"   [写] 撮影失敗: {type(e).__name__}")
+
+    # ==========================================================
+    # ★ログイン（成否確認つき・失敗時は1回だけ再試行）
+    # ログイン成功後はURLからloginが消えることで判定する（yoyakuLongと同じ判定）
+    # ==========================================================
+    def login(d):
+        last_err = None
+        for attempt in range(1, 3):
+            try:
+                d.get(LOGIN_URL)
+                try:
+                    WebDriverWait(d, LOADING_WAIT_TIMEOUT).until(EC.presence_of_element_located((By.ID, "cardNo1")))
+                except TimeoutException:
+                    raise Exception(f"ログイン画面が表示されません（ID入力欄が{LOADING_WAIT_TIMEOUT}秒待っても出ない・ID/PWは未入力）") from None
+                d.find_element(By.ID, "cardNo1").clear()
+                d.find_element(By.ID, "cardNo1").send_keys(USER_ID_1)
+                d.find_element(By.ID, "cardNo2").clear()
+                d.find_element(By.ID, "cardNo2").send_keys(USER_ID_2)
+                d.find_element(By.ID, "password").clear()
+                d.find_element(By.ID, "password").send_keys(PASSWORD)
+                d.find_element(By.ID, "password").send_keys(Keys.RETURN)
+                try:
+                    WebDriverWait(d, LOADING_WAIT_TIMEOUT).until(lambda x: "login" not in x.current_url.lower())
+                except TimeoutException:
+                    raise Exception(f"ID・PW入力後、{LOADING_WAIT_TIMEOUT}秒待ってもログイン画面から進みません") from None
+                d.get("https://dailycheck.tc-extsys.jp/tcrappsweb/web/routineStation.html")
+                sleep(2)
+                print("[ログイン] 成功")
+                return
+            except Exception as e:
+                last_err = e
+                print(f"   !! [ログイン失敗 {attempt}/2] {type(e).__name__}: {e}")
+                save_login_evidence(d, attempt)
+                if attempt < 2:
+                    sleep(10)
+        raise Exception(f"TMAへのログインに失敗しました（PWモード={PW_MODE}・2回試行）: {type(last_err).__name__}: {last_err}")
+
+    def driver_alive(d):
+        try:
+            _ = d.current_url
+            return True
+        except Exception:
+            return False
+
+    # ==========================================================
+    # ★1ステーション分を1回だけ取得する
+    # 戻り値: (rows, bad_plates)
+    #   rows       = collected_dataに入れる行のリスト
+    #   bad_plates = 予約表が描画されていなかった車両のプレート
+    # 描画途中などで判断できない場合は StationNotReady / SessionExpired を送出
+    # ==========================================================
+    def scrape_station_once(d, item):
+        station_name = item.get('station', '不明')
+        station_cd = str(item.get('stationCd', '')).replace('.0', '')
+        city = str(item.get('city', 'other')).strip()
+
+        d.get(f"https://dailycheck.tc-extsys.jp/tcrappsweb/web/routineStationVehicle.html?stationCd={station_cd}")
+        if "login" in d.current_url.lower():
+            raise SessionExpired("ログイン画面へ戻されました")
+
+        # ローディング画面が消えるまで待つ
+        try:
+            WebDriverWait(d, LOADING_WAIT_TIMEOUT).until(EC.invisibility_of_element_located((By.CLASS_NAME, "loading-view")))
+        except TimeoutException:
+            raise StationNotReady(f"ローディング画面が{LOADING_WAIT_TIMEOUT}秒で消えませんでした")
+
+        # 車両BOXが出るまで待つ（出なければ車両0台の可能性）
+        try:
+            WebDriverWait(d, BOX_WAIT_TIMEOUT).until(EC.presence_of_element_located((By.CLASS_NAME, "car-list-box")))
+        except TimeoutException:
+            if "login" in d.current_url.lower():
+                raise SessionExpired("ログイン画面へ戻されました")
+            return [], []
+
+        # ★予約表の描画待ち（車両BOXの出現後に予約表が遅れて描画されるため）
+        # 全車両BOXで予約データ行が揃うまで、リロードせず同じページのまま待つ。
+        # 時間内に揃わなければその時点の内容で判定し、未描画の車両は最後の再巡回に回す
+        def boxes_ready(x):
+            s = BeautifulSoup(x.page_source, "lxml")
+            boxes = s.find_all("div", class_="car-list-box")
+            if not boxes:
+                return False
+            for box in boxes:
+                if box.find("div", class_="car-list-title-area") is None:
+                    return False
+                tt = box.find("table", class_="timetable")
+                if tt is None:
+                    return False
+                has_data = False
+                for r in tt.find_all("tr"):
+                    cells = r.find_all("td")
+                    if cells and any(x in (cells[0].get("class", [])) for x in ["vacant", "full", "impossible", "others"]):
+                        has_data = True
+                        break
+                if not has_data:
+                    return False
+            return ("ready", s)
+        try:
+            _, soup = WebDriverWait(d, TIMETABLE_WAIT_TIMEOUT, poll_frequency=0.5).until(boxes_ready)
+        except TimeoutException:
+            print(f"   !! 予約表が{TIMETABLE_WAIT_TIMEOUT}秒待っても揃いませんでした（描画済みの車両のみ採用）")
+            soup = BeautifulSoup(d.page_source, "lxml")
+        car_boxes = soup.find_all("div", class_="car-list-box")
+
+        # タイムライン開始時刻取得 (DOMに依存せず現在時刻のHH:00を使用)
+        now_jst = datetime.now(timezone(timedelta(hours=+9)))
+        start_time_str = now_jst.strftime('%Y-%m-%d %H:00')
+
+        rows = []
+        bad_plates = []
+        for box in car_boxes:
+            title_el = box.find("div", class_="car-list-title-area")
+            if title_el is None:
+                raise StationNotReady("車両タイトルが未描画です")
+            title = title_el.get_text(strip=True)
+            plate_raw, model = title.split(" / ") if " / " in title else (title, "")
+            # ★ここでTMA表示由来の空白（表示フォーマットのスペース区切り）を正規化して除去
+            plate = normalize_plate(plate_raw)
+
+            try:
+                status_list = []
+                data_cells = []
+                timetable = box.find("table", class_="timetable")
+                if timetable is not None:
+                    for r in timetable.find_all("tr"):
+                        cells = r.find_all("td")
+                        if cells and any(x in (cells[0].get("class", [])) for x in ["vacant", "full", "impossible", "others"]):
+                            data_cells = cells
+                            break
+
+                # ★予約データ行が無い＝描画途中。全「×」で書き込まないよう不良扱いにする
+                if not data_cells:
+                    bad_plates.append(plate)
+                    continue
+
+                for cell in data_cells:
+                    sym = "○" if "vacant" in cell.get("class", []) else ("s" if "impossible" in cell.get("class", []) else "×")
+                    for _ in range(int(cell.get("colspan", 1))): status_list.append(sym)
+
+                if len(status_list) < 288: status_list += ["×"] * (288 - len(status_list))
+                rows.append([city, station_name, plate, model.strip(), start_time_str, "".join(status_list)])
+            except Exception as ex:
+                print(f"  !! 車両解析エラー [{station_name}]: {ex}")
+                bad_plates.append(plate)
+
+        return rows, bad_plates
+
+    # ==========================================================
+    # ★1ステーション分を再試行つきで取得する
+    # - 描画未完了・タイムアウト → 待ってから再試行
+    # - セッション切れ → 再ログインして再試行
+    # - ブラウザが落ちた → ドライバを作り直して再ログイン
+    # - 一部車両だけ予約表が取れない → ★リロードによる再試行はせず、取れた分だけ採用
+    #   （同じページで最大TIMETABLE_WAIT_TIMEOUT秒待ち済み。未描画の車両は最後の再巡回で再取得）
+    # - 車両0台 → EMPTY_MAX_ATTEMPTS回まで確認し、それでも0台なら0台として確定
+    # 全試行失敗時は例外を送出（呼び出し側で失敗ステーションとして扱う）
+    # ==========================================================
+    def scrape_station(state, item):
+        last_err = None
+        for attempt in range(1, STATION_MAX_ATTEMPTS + 1):
+            is_last = (attempt == STATION_MAX_ATTEMPTS)
+            try:
+                rows, bad_plates = scrape_station_once(state["driver"], item)
+
+                if not rows and not bad_plates:
+                    if attempt < EMPTY_MAX_ATTEMPTS:
+                        raise StationNotReady("車両が0台でした（念のため再確認）")
+                    print(f"   -> 車両0台として確定")
+                    return rows, bad_plates
+
+                if bad_plates:
+                    print(f"   !! 予約表が未描画の車両あり（再巡回で再取得）: {', '.join(bad_plates)}")
+
+                return rows, bad_plates
+
+            except SessionExpired as e:
+                last_err = e
+                print(f"   !! [試行 {attempt}/{STATION_MAX_ATTEMPTS}] {e} → 再ログインします")
+                try:
+                    login(state["driver"])
+                except Exception as le:
+                    last_err = le
+            except (StationNotReady, TimeoutException) as e:
+                last_err = e
+                print(f"   !! [試行 {attempt}/{STATION_MAX_ATTEMPTS}] {type(e).__name__}: {e}")
+            except WebDriverException as e:
+                last_err = e
+                print(f"   !! [試行 {attempt}/{STATION_MAX_ATTEMPTS}] ブラウザエラー: {str(e).splitlines()[0] if str(e) else type(e).__name__}")
+                if not driver_alive(state["driver"]):
+                    print("   !! ブラウザが応答しないため作り直します")
+                    try: state["driver"].quit()
+                    except Exception: pass
+                    state["driver"] = create_driver()
+                    login(state["driver"])
+
+            if not is_last:
+                sleep(RETRY_BASE_WAIT * (2 ** (attempt - 1)))
+
+        raise Exception(f"{STATION_MAX_ATTEMPTS}回試行しても取得できませんでした（最後のエラー: {type(last_err).__name__}: {last_err}）")
+
+    state = {"driver": create_driver()}
 
     try:
         # ==========================================================
@@ -281,16 +568,14 @@ if NEEDS_SCRAPE:
         # ==========================================================
         prod_sh_key = PRODUCTION_SHEET_URL.split('/d/')[1].split('/edit')[0]
         sh_prod = gc.open_by_key(prod_sh_key)
+        sh_jks = gc.open_by_key(JKS_SHEET_ID)
 
-        driver.get(LOGIN_URL)
-        sleep(3)
-        driver.find_element(By.ID, "cardNo1").send_keys(USER_ID_1)
-        driver.find_element(By.ID, "cardNo2").send_keys(USER_ID_2)
-        driver.find_element(By.ID, "password").send_keys(PASSWORD)
-        driver.find_element(By.ID, "password").send_keys(Keys.RETURN)
-        sleep(5)
-        driver.get("https://dailycheck.tc-extsys.jp/tcrappsweb/web/routineStation.html")
-        sleep(2)
+        login(state["driver"])
+
+        # ★再試行で順序が崩れないよう、結果はステーションの元の順番(index)で保持する
+        results_by_index = {}
+        bad_by_index = {}
+        failed_indexes = []
 
         for i, item in enumerate(target_stations):
             if (i > 0) and (i % 20 == 0):
@@ -300,48 +585,70 @@ if NEEDS_SCRAPE:
                 except: pass
 
             station_name = item.get('station', '不明')
-            station_cd = str(item.get('stationCd', '')).replace('.0', '')
-            city = str(item.get('city', 'other')).strip()
-
             print(f"[{i+1}/{len(target_stations)}] {station_name}...")
-            driver.get(f"https://dailycheck.tc-extsys.jp/tcrappsweb/web/routineStationVehicle.html?stationCd={station_cd}")
-            sleep(2)
+            try:
+                rows, bad_plates = scrape_station(state, item)
+                results_by_index[i] = rows
+                bad_by_index[i] = bad_plates
+            except Exception as ex:
+                print(f"  !! [後回し] {station_name}: {ex}")
+                failed_indexes.append(i)
 
-            soup = BeautifulSoup(driver.page_source, "lxml")
-            car_boxes = soup.find_all("div", class_="car-list-box")
-
-            # タイムライン開始時刻取得 (DOMに依存せず現在時刻のHH:00を使用)
-            now_jst = datetime.now(timezone(timedelta(hours=+9)))
-            start_time_str = now_jst.strftime('%Y-%m-%d %H:00')
-
-            for box in car_boxes:
+        # ★失敗分の再巡回（サーバーが一時的に重かった分の回収）
+        # 未描画の車両が残ったステーションも対象にし、再取得で未描画が減った場合のみ結果を差し替える
+        # 全部取れるまで周回を繰り返すが、RETRY_ROUNDS_MAX周 または RETRY_TIME_BUDGET秒 で打ち切り、
+        # 取れた分だけで書き込みへ進む（1台のために全体が永久に止まり、何も書き込まれない事態を防ぐ）
+        retry_started = datetime.now().timestamp()
+        for round_no in range(1, RETRY_ROUNDS_MAX + 1):
+            partial_indexes = [i for i in range(len(target_stations)) if bad_by_index.get(i)]
+            retry_indexes = sorted(set(failed_indexes) | set(partial_indexes))
+            if not retry_indexes:
+                break
+            if datetime.now().timestamp() - retry_started > RETRY_TIME_BUDGET:
+                print(f"\n[再巡回] 合計{RETRY_TIME_BUDGET // 60}分を超えたため打ち切ります。")
+                break
+            print(f"\n[再巡回 {round_no}周目/{RETRY_ROUNDS_MAX}] 取得失敗 {len(failed_indexes)}件・未描画車両ありのステーション {len(partial_indexes)}件を{SECOND_PASS_WAIT}秒後に再取得します...")
+            sleep(SECOND_PASS_WAIT)
+            still_failed = []
+            for n, i in enumerate(retry_indexes):
+                if datetime.now().timestamp() - retry_started > RETRY_TIME_BUDGET:
+                    print(f"   !! 再巡回が合計{RETRY_TIME_BUDGET // 60}分を超えたため、残りは打ち切ります。")
+                    still_failed.extend(j for j in retry_indexes[n:] if j not in results_by_index)
+                    break
+                item = target_stations[i]
+                station_name = item.get('station', '不明')
+                print(f"[再巡回{round_no} {n+1}/{len(retry_indexes)}] {station_name}...")
                 try:
-                    title = box.find("div", class_="car-list-title-area").get_text(strip=True)
-                    plate_raw, model = title.split(" / ") if " / " in title else (title, "")
-                    # ★ここでTMA表示由来の空白（表示フォーマットのスペース区切り）を正規化して除去
-                    plate = normalize_plate(plate_raw)
+                    rows, bad_plates = scrape_station(state, item)
+                    if i not in results_by_index or len(bad_plates) < len(bad_by_index.get(i, [])):
+                        results_by_index[i] = rows
+                        bad_by_index[i] = bad_plates
+                except Exception as ex:
+                    print(f"  !! [取得失敗] {station_name}: {ex}")
+                    if i not in results_by_index:
+                        still_failed.append(i)
+            failed_indexes = still_failed
 
-                    status_list = []
-                    data_cells = []
-                    for r in box.find("table", class_="timetable").find_all("tr"):
-                        cells = r.find_all("td")
-                        if cells and any(x in (cells[0].get("class", [])) for x in ["vacant", "full", "impossible", "others"]):
-                            data_cells = cells
-                            break
+        # 元の順番で組み立て
+        for i in range(len(target_stations)):
+            if i in results_by_index:
+                collected_data.extend(results_by_index[i])
+            for plate in bad_by_index.get(i, []):
+                failed_vehicles.append(f"{target_stations[i].get('station', '不明')}/{plate}")
+        failed_stations = [target_stations[i].get('station', '不明') for i in failed_indexes]
 
-                    if data_cells:
-                        for cell in data_cells:
-                            sym = "○" if "vacant" in cell.get("class", []) else ("s" if "impossible" in cell.get("class", []) else "×")
-                            for _ in range(int(cell.get("colspan", 1))): status_list.append(sym)
-
-                    if len(status_list) < 288: status_list += ["×"] * (288 - len(status_list))
-                    collected_data.append([city, station_name, plate, model.strip(), start_time_str, "".join(status_list)])
-                except: pass
+        if failed_stations or failed_vehicles:
+            print(f"\n[取得失敗まとめ]\n{format_failures(failed_stations, failed_vehicles)}")
 
         if STAGE == 'scrape':
             # ★scrape専用: 収集結果をJSONに保存。書き込みはwrite jobに任せる
             with open(COLLECTED_DATA_FILE, "w", encoding="utf-8") as f:
-                json.dump({"target_area": TARGET_AREA, "collected_data": collected_data}, f, ensure_ascii=False)
+                json.dump({
+                    "target_area": TARGET_AREA,
+                    "collected_data": collected_data,
+                    "failed_stations": failed_stations,
+                    "failed_vehicles": failed_vehicles
+                }, f, ensure_ascii=False)
             print(f"\n[scrape完了] {len(collected_data)}件を{COLLECTED_DATA_FILE}に保存しました。")
 
     except Exception as e:
@@ -351,7 +658,8 @@ if NEEDS_SCRAPE:
         sys.exit(1)
 
     finally:
-        if 'driver' in locals(): driver.quit()
+        try: state["driver"].quit()
+        except Exception: pass
         try:
             sh_prod_fin = gc.open_by_key(prod_sh_key)
             ws_status_fin = sh_prod_fin.worksheet("SystemStatus")
@@ -368,6 +676,10 @@ if NEEDS_WRITE:
             payload = json.load(f)
         collected_data = payload.get("collected_data", [])
         TARGET_AREA = payload.get("target_area", TARGET_AREA)
+        failed_stations = payload.get("failed_stations", [])
+        failed_vehicles = payload.get("failed_vehicles", [])
+
+    failure_text = format_failures(failed_stations, failed_vehicles)
 
     try:
         # ==========================================================
@@ -418,7 +730,7 @@ if NEEDS_WRITE:
                 GAS_URL = "https://script.google.com/macros/s/AKfycby_h_EtlHsp2Tx_5RZdaY9RBimo4D6ASJrHLwwo1pOGtrHS0kjJxPGL0jfA9Sd5S8Ts/exec"
                 try:
                     req = urllib.request.Request(
-                        GAS_URL + "?action=forceAllAbsenceCheck",
+                        f"{GAS_URL}?action=forceAllAbsenceCheck",
                         headers={"User-Agent": "Mozilla/5.0"}
                     )
                     with urllib.request.urlopen(req, timeout=60) as res:
@@ -429,7 +741,16 @@ if NEEDS_WRITE:
                     send_discord_notification(f"⚠️ 【警告】 force_all完了後のTMA不在チェック呼び出しに失敗しました:\n```{e}```")
 
             status_prefix = "【全件強制更新】" if TARGET_AREA == 'force_all' else "【更新完了】"
-            send_discord_notification(f"✅ {status_prefix} {TARGET_AREA.upper()} 両シートの更新が完了しました！")
+            # ★取得失敗があれば完了通知に添える
+            if failure_text:
+                send_discord_notification(f"✅ {status_prefix} {TARGET_AREA.upper()} 両シートの更新が完了しました（一部取得失敗あり）\n{failure_text}")
+            else:
+                send_discord_notification(f"✅ {status_prefix} {TARGET_AREA.upper()} 両シートの更新が完了しました！")
+        else:
+            # データが0件の場合はDiscordに警告を送る
+            print("!! [警告] スクレイピング完了しましたがデータが0件でした")
+            extra = f"\n{failure_text}" if failure_text else ""
+            send_discord_notification(f"⚠️ 【警告】 {TARGET_AREA.upper()} スクレイピング完了しましたがデータが0件でした。ログインや構造を確認してください。{extra}")
 
     except Exception as e:
         print(f"\nエラー発生のため停止: {e}")
